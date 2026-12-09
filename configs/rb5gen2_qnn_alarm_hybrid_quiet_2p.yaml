@@ -1,0 +1,98 @@
+# RB5 Gen2 (Qualcomm QCS8550, Hexagon HTP v73, Ubuntu 22.04 image, GStreamer 1.20.3) - final configuration for TWO gbench processes (YOLOv6n 640x360: one process tops out at 53 QNN sessions).
+# The image ships no qtimlqnn: build it from the open IM SDK sources (CodeLinaro gst-plugins-qti-oss, branch
+# im-sdk.lnx.1.0.0.r8-rel) and load it with GST_PLUGIN_PATH=${EB_QTI_PLUGINS} (see docs/REPRODUCE.md#rb5-gen2).
+# QNN runtime: 2.51 in ${EB_QNN_ROOT}/{lib,skel}; the image's own /usr/lib QNN 2.31 must not be used (QNN_QUIET_REAL,
+# LD_LIBRARY_PATH, ADSP_LIBRARY_PATH and system= all point at 2.51; tools/env/rb5.sh sets them).
+# Decode: Codec2 qtic2vdec on the hardware decoder (v4l2h264dec fails on this image), 16 sessions per process (2 x 16 = the 32-session device cap); further streams on
+# the CPU (avdec) and converted by the fcv engine, because the gles engine rejects system-memory NV12.
+# qtimlvconverter engine=gles needs the image's own Weston (socket /run/user/root/wayland-1): XDG_RUNTIME_DIR=/run/user/root
+# WAYLAND_DISPLAY=wayland-1, otherwise SIGSEGV.
+# Inference: qtimlqnn with the QNN backend loaded through tools/qnnquiet (logger at ERROR instead of VERBOSE).
+# Alarm: person-only W8A8 models (lib{yolov6n,yolo26n}p_perf.so) -> raw float tensors through a FIFO per camera ->
+# tools/zonealarm --raw-yolo.
+# Run under taskset -c 3-7 with interrupts pinned (tools/rb5_irq_pin.sh) and GB_STAGGER_MS=500; see tools/series/rb5.sh.
+platform: qcs8550_rb5gen2_qnn_quiet2p
+
+sender:                 # machine serving N looped RTSP streams per codec (sender/)
+  host: ${EB_SENDER_HOST}   # RTSP sender (wired, not under test): export EB_SENDER_HOST=<address>
+  port: 8554
+
+stream:
+  width: 1920
+  height: 1080
+  fps: 15
+
+model:
+  name: yolo26n
+  path: ${EB_MODELS}/libyolo26np_perf.so   # person-only outputs for --raw-yolo (series pass --model)
+  input: 640
+
+rtsp:
+  latency_ms: 50
+  protocols: tcp
+
+saturation:
+  min_fps_fraction: 0.95
+  latency_p95_limit_ms: 250
+
+codecs:
+  h264:
+    decode: "rtph264depay ! h264parse name=parse{i} ! qtic2vdec name=dec{i} ! video/x-raw,format=NV12"
+    hw_max_streams: 16   # msm_vidc cap: 32 concurrent decoder sessions; further streams use the CPU decoder
+    engine_sw: fcv   # qtimlvconverter gles rejects system-memory NV12 (not-negotiated); fcv accepts it
+    decode_sw: "rtph264depay ! h264parse name=parse{i} ! avdec_h264 name=dec{i} ! videoconvert ! video/x-raw,format=NV12"
+  h265:
+    decode: "rtph265depay ! h265parse name=parse{i} ! qtic2vdec name=dec{i} ! video/x-raw,format=NV12"
+    hw_max_streams: 16   # same 32-session cap as H.264; streams beyond it use the CPU decoder (added 2026-12-02 for h265sub N>32)
+    engine_sw: fcv
+    decode_sw: "rtph265depay ! h265parse name=parse{i} ! avdec_h265 name=dec{i} ! videoconvert ! video/x-raw,format=NV12"
+
+pipeline:
+  queue: "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream"
+  full: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    qtimlvconverter name=pre{i} engine=gles image-disposition=centre !
+    qtimlqnn name=inf{i} backend=${EB_BUILD}/qnnquiet/libQnnHtpQuiet.so system=${EB_QNN_ROOT}/lib/libQnnSystem.so model={model} !
+    fakesink name=sink{i} sync=false async=false
+  zone_alarm: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    qtimlvconverter name=pre{i} engine={engine} image-disposition=centre !
+    qtimlqnn name=inf{i} backend=${EB_BUILD}/qnnquiet/libQnnHtpQuiet.so system=${EB_QNN_ROOT}/lib/libQnnSystem.so model={model} !
+    identity name=det{i} !
+    filesink name=sink{i} location={det_file} buffer-mode=2 sync=false async=false
+  decode_only: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} ! identity name=inf{i} ! fakesink name=sink{i} sync=false async=false
+  preprocess_only: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    qtimlvconverter name=pre{i} engine=gles image-disposition=centre !
+    identity name=inf{i} ! fakesink name=sink{i} sync=false async=false
+  npu_only: >
+    videotestsrc is-live=false pattern=black !
+    video/x-raw,format=NV12,width=1920,height=1080,framerate=1000/1 !
+    qtimlvconverter name=pre{i} engine=gles image-disposition=centre !
+    qtimlqnn name=inf{i} backend=${EB_BUILD}/qnnquiet/libQnnHtpQuiet.so system=${EB_QNN_ROOT}/lib/libQnnSystem.so model={model} !
+    fakesink name=sink{i} sync=false async=false
+
+
+preflight:
+  elements: [rtspsrc, rtph264depay, rtph265depay, h264parse, h265parse, qtic2vdec, qtimlvconverter, qtimlqnn, qtimlvdetection]
+  commands:
+    qnn_runtime: "ls ${EB_QNN_ROOT}/lib | head -3; strings ${EB_QNN_ROOT}/lib/libQnnHtp.so | grep -m1 -E '^v2[.][0-9]+'"
+    cpu_governor: "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+    model_so: "ls -la ${EB_MODELS}/*p_perf.so"
+
+# Mode zone-alarm (gbench/zone.py): raw person tensors per camera through a FIFO -> tools/zonealarm --raw-yolo (see header).
+zonealarm:
+  bin: ${EB_BUILD}/zonealarm/zonealarm
+  zone: [[0.20, 0.50], [0.80, 0.50], [0.80, 1.00], [0.20, 1.00]]
+  conf: 0.4
+  src_aspect: 1.7778
+  repeat_s: 1.0
+  hold_s: 1.0
+  fifo: true
+  extra_args: ["--raw-yolo", "8400"]
+  labels: ${EB_ROOT}/configs/coco.labels

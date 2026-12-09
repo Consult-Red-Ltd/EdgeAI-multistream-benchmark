@@ -1,0 +1,116 @@
+# Raspberry Pi 5 + Hailo-8L, Trixie (as rpi5_hailo_trixie.yaml) with CROSS-CAMERA BATCHING: every camera branch feeds
+# hailoroundrobin -> ONE hailonet with batch-size = N (number of cameras) -> hailostreamrouter -> back to its own branch.
+# Point of the test (2026-12-03): latency cost of batching for the multi-context YOLO26n HEF (4 contexts on the 8L);
+# 28.11 gst-launch test without probes: 4 cameras instead of 3. hailoroundrobin mode (gst-inspect): 0 = funnel (push
+# every frame as soon as it arrives), 1 = blocking (strict turn, waits for the camera whose turn it is; element default),
+# 2 = non-blocking (strict turn, skips a camera without a frame); override per run with GB_VARS=rr_mode=1.
+platform: rpi5_hailo_trixie_batch
+
+sender:                 # PC publishing N looped RTSP streams (see ../sender/)
+  host: ${EB_SENDER_HOST}   # RTSP sender (wired, not under test): export EB_SENDER_HOST=<address>
+  port: 8554
+
+stream:                 # what the sender publishes (normalised reference clips)
+  width: 1920
+  height: 1080
+  fps: 15
+
+model:
+  name: yolo26n
+  path: ${EB_MODELS}/yolo26n_h8l.hef     # Hailo Model Zoo v2.18 precompiled, HAILO8L
+  input: 640
+
+rtsp:
+  latency_ms: 50        # rtspsrc default is 2000 ms jitter buffer -> would add 2 s of fake latency
+  protocols: tcp        # LAN: no UDP loss, so every drop in the report is the board's fault
+
+saturation:             # "stream level is sustained" criterion
+  min_fps_fraction: 0.95
+  latency_p95_limit_ms: 250
+
+codecs:
+  h264:
+    decode: "rtph264depay ! h264parse name=parse{i} ! avdec_h264 name=dec{i}"      # CPU (no HW H.264 on RPi 5)
+  h265:
+    decode: "rtph265depay ! h265parse name=parse{i} ! avdec_h265 name=dec{i}"      # CPU baseline (HW variant: rpi5_hailo_trixie_hwdec.yaml)
+
+vars:
+  rr_mode: 0
+
+pipeline:
+  queue: "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream"
+  # shared part, emitted once (gbench build_pipeline: `<template>_shared`); {n} = number of cameras = batch size
+  full_shared: >
+    hailoroundrobin name=rr mode={rr_mode} !
+    hailonet name=npu hef-path={model} vdevice-group-id=1 batch-size={n} !
+    hailostreamrouter name=sr {router_pads}
+  # per camera: decode + letterbox as in rpi5_hailo_trixie.yaml, into the round robin; the router output is the
+  # "inf" point (inference result of this camera's frame), so latency includes waiting for the batch to fill
+  full: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    videoscale add-borders=true ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1 !
+    videoconvert ! capsfilter name=pre{i} caps=video/x-raw,format=RGB,width={w},height={h} ! rr.sink_{i}
+    sr.src_{i} ! identity name=inf{i} ! fakesink name=sink{i} sync=false async=false
+  # zone-alarm: the TAPPAS post-process (hailofilter) runs once on the shared branch, BEFORE the router (as in the TAPPAS
+  # multi-stream examples); after the router it hit "write map requested on non-writable buffer" and the run hung.
+  # So here the "inf" point includes the post-process (~1 ms); the JSON export stays per camera.
+  zone_alarm_shared: >
+    hailoroundrobin name=rr mode={rr_mode} !
+    hailonet name=npu hef-path={model} vdevice-group-id=1 batch-size={n} !
+    hailofilter so-path={post_so} qos=false !
+    hailostreamrouter name=sr {router_pads}
+  zone_alarm: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    videoscale add-borders=true ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1 !
+    videoconvert ! capsfilter name=pre{i} caps=video/x-raw,format=RGB,width={w},height={h} ! rr.sink_{i}
+    sr.src_{i} ! identity name=inf{i} !
+    hailoexportfile name=det{i} location={det_file} !
+    fakesink name=sink{i} sync=false async=false
+
+# Zone-intrusion alarm (mode full-alarm, gbench/postprocess.py): person (class 0) with score > conf whose foot point
+# lies inside `zone` (polygon in letterbox-normalised 640x640 coordinates). Decoder chosen by model-path substring.
+postprocess:
+  conf: 0.4
+  person_class: 0
+  zone: [[0.20, 0.50], [0.80, 0.50], [0.80, 0.78], [0.20, 0.78]]
+  # hailonet does not expose output tensors to Python; hailofilter runs a C++ .so that turns them into
+  # HailoDetection objects (YOLOv6n: stock TAPPAS NMS parser; YOLO26n: tools/hailo_post/hailo_yolo26_person.cpp, built on the board)
+  filters: {"v6n": /usr/lib/aarch64-linux-gnu/hailo/tappas/post_processes/libyolo_hailortpp_post.so,
+            "26n": ${EB_BUILD}/hailo_post/libyolo26_person_post.so}
+  decoders: {"v6n": hailo_det, "26n": hailo_det}
+
+preflight:
+  elements: [rtspsrc, rtph264depay, rtph265depay, h264parse, h265parse, avdec_h264, avdec_h265,
+             libde265dec, v4l2slh264dec, v4l2slh265dec, videoscale, videoconvert, hailonet, hailofilter]
+  commands:
+    hailo_identify: "hailortcli fw-control identify 2>&1 | grep -a -E 'Firmware|Device Architecture|Product'"
+    hailo_pcie_link: "sudo lspci -vv -s $(lspci | grep -i hailo | cut -d' ' -f1) 2>/dev/null | grep -E 'LnkCap:|LnkSta:'"
+    pcie_topology: "lspci -t"
+    pcie_aer: "cat /sys/bus/pci/devices/*/aer_dev_correctable 2>/dev/null | grep -E 'TOTAL' | head -3"
+    rpi_firmware: "vcgencmd version | head -2"
+    nvme_present: "lspci | grep -i 'non-volatile'"
+    hef_info: "hailortcli parse-hef ${EB_MODELS}/yolo26n_h8l.hef 2>&1 | head -14"
+
+# Optional instruments (see gbench/hooks.py). Leave commented until a meter is available.
+# hooks:
+#   measure_start: "echo start >> /dev/shm/meter_marks.txt"
+#   measure_end:   "echo end   >> /dev/shm/meter_marks.txt"
+# power:
+#   sample_cmd: "python3 read_meter.py"   # prints watts
+#   interval_s: 1.0
+
+per_level_commands:
+  throttled: "vcgencmd get_throttled"     # 0x0 = never throttled / undervolted since boot (cumulative!)
+
+# Mode zone-alarm (gbench/zone.py): the pipeline ends with the vendor's detection export (one JSON file per camera in
+# /dev/shm); the zone check runs in tools/zonealarm (C++, same binary source on every platform) and writes alarm
+# events as JSON Lines. Zone in camera-frame coordinates (0..1 of the original picture): lower-middle part.
+zonealarm:
+  bin: ${EB_BUILD}/zonealarm/zonealarm
+  zone: [[0.20, 0.50], [0.80, 0.50], [0.80, 1.00], [0.20, 1.00]]
+  conf: 0.4
+  src_aspect: 1.7778        # 16:9 cameras; only used to undo the letterbox for TAPPAS coordinates
+  repeat_s: 1.0
+  hold_s: 1.0

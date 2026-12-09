@@ -1,0 +1,28 @@
+{
+  "_about": "Cameras held within the criteria in the original study (December 2026). Key: board / model / stream; value per codec. 'limited_by' = what failed at the next level. Notes: 8L YOLO26n = one shared batched hailonet (batch 1 per camera: 3); 10H YOLOv6n 640x360 = NHCW repack + shared hailonet (vendor elements: 15 on H.264); RB5 YOLOv6n 640x360 = two processes; all Qualcomm cells with the QNN logger at ERROR (tools/qnnquiet).",
+  "criterion": {
+    "target_fps": 15.0,
+    "min_slowest_stream_fps": 14.25,
+    "max_p95_latency_ms": 250.0,
+    "repetitions": 3,
+    "valid_output": "zonealarm read >= 97% of exported frames, alarm_ratio > 0, no failed NPU execution"
+  },
+  "cells": [
+    {"board": "RPi 5 + Hailo-8L",  "model": "YOLO26n", "stream": "1080p",   "h264": 4,  "h265": 4,  "limited_by": {"h264": "PCIe link", "h265": "PCIe link"}, "configs": {"h264": "rpi5_hailo_trixie_batch", "h265": "rpi5_hailo_trixie_batch_hwfast"}},
+    {"board": "RPi 5 + Hailo-8L",  "model": "YOLO26n", "stream": "640x360", "h264": 4,  "h265": 4,  "limited_by": {"h264": "PCIe link", "h265": "PCIe link"}, "configs": {"h264": "rpi5_hailo_trixie_batch", "h265": "rpi5_hailo_trixie_batch_hwfast"}},
+    {"board": "RPi 5 + Hailo-8L",  "model": "YOLOv6n", "stream": "1080p",   "h264": 9,  "h265": 13, "limited_by": {"h264": "CPU", "h265": "CPU"}, "configs": {"h264": "rpi5_hailo_trixie", "h265": "rpi5_hailo_trixie_hwfast"}},
+    {"board": "RPi 5 + Hailo-8L",  "model": "YOLOv6n", "stream": "640x360", "h264": 18, "h265": 18, "limited_by": {"h264": "NPU", "h265": "NPU"}, "configs": {"h264": "rpi5_hailo_trixie", "h265": "rpi5_hailo_trixie_hwfast"}},
+    {"board": "RPi 5 + Hailo-10H", "model": "YOLO26n", "stream": "1080p",   "h264": 9,  "h265": 12, "limited_by": {"h264": "CPU", "h265": "NPU"}, "configs": {"h264": "rpi5_hailo10h_trixie", "h265": "rpi5_hailo10h_trixie_hwfast"}},
+    {"board": "RPi 5 + Hailo-10H", "model": "YOLO26n", "stream": "640x360", "h264": 12, "h265": 12, "limited_by": {"h264": "NPU", "h265": "NPU"}, "configs": {"h264": "rpi5_hailo10h_trixie", "h265": "rpi5_hailo10h_trixie_hwfast"}},
+    {"board": "RPi 5 + Hailo-10H", "model": "YOLOv6n", "stream": "1080p",   "h264": 9,  "h265": 14, "limited_by": {"h264": "CPU", "h265": "CPU"}, "configs": {"h264": "rpi5_hailo10h_trixie", "h265": "rpi5_hailo10h_trixie_hwfast"}},
+    {"board": "RPi 5 + Hailo-10H", "model": "YOLOv6n", "stream": "640x360", "h264": 22, "h265": 26, "limited_by": {"h264": "CPU", "h265": "CPU"}, "configs": {"h264": "rpi5_hailo10h_trixie_nhcw_rr", "h265": "rpi5_hailo10h_trixie_nhcw_rr_hwfast"}},
+    {"board": "Rubik Pi 3",        "model": "YOLO26n", "stream": "1080p",   "h264": 15, "h265": 13, "limited_by": {"h264": "CPU", "h265": "CPU"}, "configs": {"h264": "rubik_qcs6490_hybrid9_raw", "h265": "rubik_qcs6490_hybrid9_raw"}},
+    {"board": "Rubik Pi 3",        "model": "YOLO26n", "stream": "640x360", "h264": 19, "h265": 18, "limited_by": {"h264": "NPU", "h265": "NPU"}, "configs": {"h264": "rubik_qcs6490_hybrid16_raw", "h265": "rubik_qcs6490_hybrid16_raw"}},
+    {"board": "Rubik Pi 3",        "model": "YOLOv6n", "stream": "1080p",   "h264": 16, "h265": 13, "limited_by": {"h264": "CPU", "h265": "CPU"}, "configs": {"h264": "rubik_qcs6490_hybrid9_raw", "h265": "rubik_qcs6490_hybrid9_raw"}},
+    {"board": "Rubik Pi 3",        "model": "YOLOv6n", "stream": "640x360", "h264": 20, "h265": 19, "limited_by": {"h264": "NPU", "h265": "NPU"}, "configs": {"h264": "rubik_qcs6490_hybrid16_raw", "h265": "rubik_qcs6490_hybrid16_raw"}},
+    {"board": "RB5 Gen2",          "model": "YOLO26n", "stream": "1080p",   "h264": 33, "h265": 33, "limited_by": {"h264": "CPU", "h265": "CPU"}, "configs": {"h264": "rb5gen2_qnn_alarm_hybrid_quiet", "h265": "rb5gen2_qnn_alarm_hybrid_quiet"}},
+    {"board": "RB5 Gen2",          "model": "YOLO26n", "stream": "640x360", "h264": 36, "h265": 36, "limited_by": {"h264": "NPU", "h265": "NPU"}, "configs": {"h264": "rb5gen2_qnn_alarm_hybrid_quiet", "h265": "rb5gen2_qnn_alarm_hybrid_quiet"}},
+    {"board": "RB5 Gen2",          "model": "YOLOv6n", "stream": "1080p",   "h264": 33, "h265": 33, "limited_by": {"h264": "CPU", "h265": "CPU"}, "configs": {"h264": "rb5gen2_qnn_alarm_hybrid_quiet", "h265": "rb5gen2_qnn_alarm_hybrid_quiet"}},
+    {"board": "RB5 Gen2",          "model": "YOLOv6n", "stream": "640x360", "h264": 58, "h265": 56, "limited_by": {"h264": "NPU", "h265": "NPU"}, "configs": {"h264": "rb5gen2_qnn_alarm_hybrid_quiet_2p", "h265": "rb5gen2_qnn_alarm_hybrid_quiet_2p"}}
+  ]
+}

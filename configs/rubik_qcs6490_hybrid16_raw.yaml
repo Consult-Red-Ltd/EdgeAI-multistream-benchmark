@@ -1,0 +1,122 @@
+# Rubik Pi 3 (Qualcomm QCS6490, Hexagon HTP v68, Ubuntu 24.04, QAIRT 2.49 from apt, GStreamer 1.24 qcom) - final configuration.
+# Decode: the first 16 streams on the hardware decoder (v4l2h26xdec), the rest on the CPU (avdec, gstreamer1.0-libav):
+# the msm_vidc driver allows 16 sessions, and at 1080p decoder memory runs out at the 10th stream (vb2_streamon -12).
+# Use hybrid9 for 1080p and hybrid16 for the 640x360 sub-stream.
+# Inference: stock qtimlqnn, with the QNN backend loaded through tools/qnnquiet (libQnnHtpQuiet.so: logger at ERROR instead
+# of the element's hard-coded VERBOSE, which costs ~20 % of NPU throughput here; QNN_QUIET_REAL defaults to /usr/lib/libQnnHtp.so).
+# Alarm: person-only W8A8 models (lib{yolov6n,yolo26n}p_v68_perf.so, models/README.md) emit boxes [1,8400,4] + a person score
+# [1,8400]; the raw float tensors go through a FIFO per camera to tools/zonealarm --raw-yolo (threshold + NMS + zone test in C++).
+# Run with GB_STAGGER_MS=500 (decoders opened one by one); see tools/series/rubik.sh.
+platform: rubik_qcs6490_hybrid16_raw
+
+sender:                 # machine serving N looped RTSP streams per codec (sender/)
+  host: ${EB_SENDER_HOST}   # RTSP sender (wired, not under test): export EB_SENDER_HOST=<address>
+  port: 8554
+
+stream:
+  width: 1920
+  height: 1080
+  fps: 15
+
+model:
+  name: yolov6n
+  path: ${EB_MODELS}/libyolov6np_v68_perf.so   # person-only outputs for --raw-yolo (series pass --model)
+  input: 640
+
+rtsp:
+  latency_ms: 50
+  protocols: tcp
+
+saturation:
+  min_fps_fraction: 0.95
+  latency_p95_limit_ms: 250
+
+codecs:
+  h264:
+    decode: "rtph264depay ! h264parse name=parse{i} ! v4l2h264dec name=dec{i}"      # HW (Venus VPU)
+    hw_max_streams: 16
+    decode_sw: "rtph264depay ! h264parse name=parse{i} ! avdec_h264 name=dec{i} ! videoconvert ! video/x-raw,format=NV12"   # CPU (gstreamer1.0-libav); I420->NV12 for qtimlvconverter
+  h265:
+    decode: "rtph265depay ! h265parse name=parse{i} ! v4l2h265dec name=dec{i}"      # HW (Venus VPU)
+    hw_max_streams: 16
+    decode_sw: "rtph265depay ! h265parse name=parse{i} ! avdec_h265 name=dec{i} ! videoconvert ! video/x-raw,format=NV12"   # CPU (gstreamer1.0-libav)
+
+pipeline:
+  queue: "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream"
+  # qtimlvconverter does scale + letterbox (image-disposition=centre) + NV12->RGB + quantisation in ONE GPU (GLES) pass
+  full: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    qtimlvconverter name=pre{i} image-disposition=centre !
+    qtimlqnn name=inf{i} backend=${EB_BUILD}/qnnquiet/libQnnHtpQuiet.so model={model} !
+    fakesink name=sink{i} sync=false async=false
+  # same as full, but results go to Python: zone-intrusion alarm (mode full-alarm)
+  full_alarm: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    qtimlvconverter name=pre{i} image-disposition=centre !
+    qtimlqnn name=inf{i} backend=${EB_BUILD}/qnnquiet/libQnnHtpQuiet.so model={model} !
+    appsink name=sink{i} sync=false async=false max-buffers=2 drop=true
+  # zone-alarm: raw person-only tensors -> FIFO per camera -> tools/zonealarm --raw-yolo (threshold + NMS + zone test in C++);
+  # zone check in tools/zonealarm (mode zone-alarm, --raw-yolo; person-only models)
+  zone_alarm: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    qtimlvconverter name=pre{i} image-disposition=centre !
+    qtimlqnn name=inf{i} backend=${EB_BUILD}/qnnquiet/libQnnHtpQuiet.so model={model} !
+    identity name=det{i} !
+    filesink name=sink{i} location={det_file} buffer-mode=2 sync=false async=false
+  # stage isolation: decode only / decode + GPU letterbox+CSC+quantise (qtimlvconverter), no NPU
+  decode_only: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} ! identity name=inf{i} ! fakesink name=sink{i} sync=false async=false
+  preprocess_only: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    qtimlvconverter name=pre{i} image-disposition=centre !
+    identity name=inf{i} ! fakesink name=sink{i} sync=false async=false
+  # no video decode and no scaling: constant frames into converter + NPU element (converter is still in the loop,
+  # it is required to build the input tensor).
+  npu_only: >
+    videotestsrc is-live=false pattern=black !
+    video/x-raw,format=NV12,width=1920,height=1080,framerate=1000/1 !
+    qtimlvconverter name=pre{i} image-disposition=centre !
+    qtimlqnn name=inf{i} backend=${EB_BUILD}/qnnquiet/libQnnHtpQuiet.so model={model} !
+    fakesink name=sink{i} sync=false async=false
+
+# Optional instruments (see gbench/hooks.py):
+# hooks: {measure_start: "...", measure_end: "..."}
+# power: {sample_cmd: "...", interval_s: 1.0}
+
+# Zone-intrusion alarm (mode full-alarm, gbench/postprocess.py): person (class 0) with score > conf whose foot point
+# lies inside `zone` (polygon in letterbox-normalised 640x640 coordinates). Decoder chosen by model-path substring.
+postprocess:
+  conf: 0.4
+  person_class: 0
+  zone: [[0.20, 0.50], [0.80, 0.50], [0.80, 0.78], [0.20, 0.78]]
+  decoders: {"v6n": qnn_yolov6_raw, "26n": qnn_yolo26}
+
+preflight:
+  elements: [rtspsrc, rtph264depay, rtph265depay, h264parse, h265parse, v4l2h264dec, v4l2h265dec, avdec_h264, avdec_h265,
+             qtivtransform, qtimlvconverter, qtimlqnn, qtimltflite, qtimlpostprocess, videoscale, videoconvert]
+  commands:
+    qnn_runtime: "dpkg -l | grep -E 'libqnn|libsnpe' | awk '{print $2, $3}'"
+    qcom_plugins: "dpkg -l | grep -E 'gstreamer1.0-plugins-qcom-(mlqnn|mlvconverter|vtransform) ' | awk '{print $2, $3}'"
+    cpu_governor: "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+    network_routes: "ip route"
+    model_so: "ls -la ${EB_MODELS}/*p_v68_perf.so"
+    libav: "dpkg -l gstreamer1.0-libav | tail -1 | awk '{print $2, $3}'"
+
+# Mode zone-alarm (gbench/zone.py): the pipeline ends with the vendor's detection export (one JSON file per camera in
+# /dev/shm); the zone check runs in tools/zonealarm (C++, same binary source on every platform) and writes alarm
+# events as JSON Lines. Zone in camera-frame coordinates (0..1 of the original picture): lower-middle part.
+zonealarm:
+  bin: ${EB_BUILD}/zonealarm/zonealarm
+  zone: [[0.20, 0.50], [0.80, 0.50], [0.80, 1.00], [0.20, 1.00]]
+  conf: 0.4
+  src_aspect: 1.7778        # 16:9 cameras; only used to undo the letterbox for TAPPAS coordinates
+  repeat_s: 1.0
+  hold_s: 1.0
+  fifo: true
+  extra_args: ["--raw-yolo", "8400"]
+  labels: ${EB_ROOT}/configs/coco.labels   # Qualcomm IM SDK label format (configs/coco.labels)

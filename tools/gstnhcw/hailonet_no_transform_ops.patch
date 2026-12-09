@@ -1,0 +1,17 @@
+diff --git a/hailort/libhailort/bindings/gstreamer/gst-hailo/gsthailonet.cpp b/hailort/libhailort/bindings/gstreamer/gst-hailo/gsthailonet.cpp
+index 1c1c93b..35828b0 100644
+--- a/hailort/libhailort/bindings/gstreamer/gst-hailo/gsthailonet.cpp
++++ b/hailort/libhailort/bindings/gstreamer/gst-hailo/gsthailonet.cpp
+@@ -336,8 +336,10 @@ static hailo_status gst_hailonet_configure(GstHailoNet *self)
+     if (self->impl->props.m_no_transform.get()) {
+         for (const auto &output_name : self->impl->infer_model->get_output_names()) {
+             // In case transformation is disabled - format order will be the same as we get from the HW (stream info).
+-            TRY(const auto output_stream_infos, self->impl->infer_model->hef().get_stream_info_by_name(output_name, HAILO_D2H_STREAM));
+-            self->impl->infer_model->output(output_name)->set_format_order(output_stream_infos.format.order);
++            // gbench patch: an output produced by an op (e.g. the NMS post-process) is not a HW stream - keep its default format
++            auto output_stream_infos = self->impl->infer_model->hef().get_stream_info_by_name(output_name, HAILO_D2H_STREAM);
++            if (!output_stream_infos) { continue; }
++            self->impl->infer_model->output(output_name)->set_format_order(output_stream_infos->format.order);
+         }
+     }
+ 

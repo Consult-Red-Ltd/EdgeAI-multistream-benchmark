@@ -1,0 +1,37 @@
+# ---- local lab access: hosts, users, passwords (never commit) ----
+LAB_ACCESS.local.md
+*.local.md
+*.local.yaml
+.env
+
+# ---- measurement output (your own runs) ----
+results/*
+!results/README.md
+analysis/figures/out/
+
+# ---- models, SDK files, binaries, clips ----
+*.hef
+*.onnx
+*.onnx.data
+*.tflite
+*.dlc
+*.bin
+*.so
+*.o
+*.npy
+*.mp4
+*.mkv
+*.y4m
+sender/media/
+sender/tools/
+sender/mediamtx_gbench.yml
+sender/*.log
+models/out/
+/build/
+
+# ---- Python / editors ----
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/

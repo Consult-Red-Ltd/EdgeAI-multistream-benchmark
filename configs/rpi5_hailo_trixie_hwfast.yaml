@@ -1,0 +1,123 @@
+# 2026-12-08 H.265 re-measurement (Hailo-8L, per-camera hailonet): copy of rpi5_hailo_trixie.yaml with H.265 on the hardware HEVC block (v4l2slh265dec)
+# and ONE videoconvertscale pass SAND128 -> letterbox -> RGB with method=nearest-neighbour chroma-mode=none dither=none.
+# Default videoconvertscale on SAND costs ~20 ms CPU per 1080p frame, these settings ~4.6 ms (1080p, 300 frames, RPi 5);
+# detections vs the software path (videoscale bilinear): recall 0.961 / precision 0.951, same as two default paths (0.964/0.961).
+# Raspberry Pi 5 + Hailo-8L (M.2, shared PCIe switch with NVMe) - Raspberry Pi OS Trixie, kernel 6.18, HailoRT 4.23 / TAPPAS 5.1 / GStreamer 1.26 - software decode baseline
+platform: rpi5_hailo_trixie_hwfast
+
+sender:                 # PC publishing N looped RTSP streams (see ../sender/)
+  host: ${EB_SENDER_HOST}   # RTSP sender (wired, not under test): export EB_SENDER_HOST=<address>
+  port: 8554
+
+stream:                 # what the sender publishes (normalised reference clips)
+  width: 1920
+  height: 1080
+  fps: 15
+
+model:
+  name: yolo26n
+  path: ${EB_MODELS}/yolo26n_h8l.hef     # Hailo Model Zoo v2.18 precompiled, HAILO8L
+  input: 640
+
+rtsp:
+  latency_ms: 50        # rtspsrc default is 2000 ms jitter buffer -> would add 2 s of fake latency
+  protocols: tcp        # LAN: no UDP loss, so every drop in the report is the board's fault
+
+saturation:             # "stream level is sustained" criterion
+  min_fps_fraction: 0.95
+  latency_p95_limit_ms: 250
+
+codecs:
+  h264:
+    decode: "rtph264depay ! h264parse name=parse{i} ! avdec_h264 name=dec{i}"      # CPU (no HW H.264 on RPi 5)
+  h265:
+    decode: "rtph265depay ! h265parse name=parse{i} ! v4l2slh265dec name=dec{i}"   # HW HEVC block, output NV12_128C8 (SAND)
+
+pipeline:
+  queue: "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream"
+  # letterbox 16:9 -> 640x640 (add-borders keeps aspect ratio), then I420 -> RGB at the small size
+  full: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    videoconvertscale add-borders=true method=nearest-neighbour chroma-mode=none dither=none ! capsfilter name=pre{i} caps=video/x-raw,format=RGB,width={w},height={h},pixel-aspect-ratio=1/1 !
+    hailonet name=inf{i} hef-path={model} vdevice-group-id=1 batch-size=1 !
+    fakesink name=sink{i} sync=false async=false
+  # same as full, but results go to Python: zone-intrusion alarm (mode full-alarm)
+  full_alarm: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    videoconvertscale add-borders=true method=nearest-neighbour chroma-mode=none dither=none ! capsfilter name=pre{i} caps=video/x-raw,format=RGB,width={w},height={h},pixel-aspect-ratio=1/1 !
+    hailonet name=inf{i} hef-path={model} vdevice-group-id=1 batch-size=1 !
+    hailofilter so-path={post_so} qos=false !
+    appsink name=sink{i} sync=false async=false max-buffers=2 drop=true
+  # zone-alarm: TAPPAS post-process (hailofilter) + TAPPAS JSON export; zone check in tools/zonealarm (mode zone-alarm)
+  zone_alarm: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    videoconvertscale add-borders=true method=nearest-neighbour chroma-mode=none dither=none ! capsfilter name=pre{i} caps=video/x-raw,format=RGB,width={w},height={h},pixel-aspect-ratio=1/1 !
+    hailonet name=inf{i} hef-path={model} vdevice-group-id=1 batch-size=1 !
+    hailofilter so-path={post_so} qos=false !
+    hailoexportfile name=det{i} location={det_file} !
+    fakesink name=sink{i} sync=false async=false
+  # stage isolation (same branch, cut short): decode only / decode + letterbox + colour conversion, no NPU.
+  # CPU(preprocess-only) - CPU(decode-only) = cost of scaling + I420->RGB on the CPU.
+  decode_only: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} ! identity name=inf{i} ! fakesink name=sink{i} sync=false async=false
+  preprocess_only: >
+    rtspsrc location={url} latency={latency} protocols={protocols} !
+    {decode} ! {queue} !
+    videoconvertscale add-borders=true method=nearest-neighbour chroma-mode=none dither=none ! capsfilter name=pre{i} caps=video/x-raw,format=RGB,width={w},height={h},pixel-aspect-ratio=1/1 !
+    identity name=inf{i} ! fakesink name=sink{i} sync=false async=false
+  # no video at all: constant 640x640 RGB frames straight into the NPU element (ceiling incl. HailoRT dequantisation)
+  npu_only: >
+    videotestsrc is-live=false pattern=black !
+    video/x-raw,format=RGB,width={w},height={h},framerate=1000/1 !
+    hailonet name=inf{i} hef-path={model} vdevice-group-id=1 batch-size=1 !
+    fakesink name=sink{i} sync=false async=false
+
+# Zone-intrusion alarm (mode full-alarm, gbench/postprocess.py): person (class 0) with score > conf whose foot point
+# lies inside `zone` (polygon in letterbox-normalised 640x640 coordinates). Decoder chosen by model-path substring.
+postprocess:
+  conf: 0.4
+  person_class: 0
+  zone: [[0.20, 0.50], [0.80, 0.50], [0.80, 0.78], [0.20, 0.78]]
+  # hailonet does not expose output tensors to Python; hailofilter runs a C++ .so that turns them into
+  # HailoDetection objects (YOLOv6n: stock TAPPAS NMS parser; YOLO26n: tools/hailo_post/hailo_yolo26_person.cpp, built on the board)
+  filters: {"v6n": /usr/lib/aarch64-linux-gnu/hailo/tappas/post_processes/libyolo_hailortpp_post.so,
+            "26n": ${EB_BUILD}/hailo_post/libyolo26_person_post.so}
+  decoders: {"v6n": hailo_det, "26n": hailo_det}
+
+preflight:
+  elements: [rtspsrc, rtph264depay, rtph265depay, h264parse, h265parse, avdec_h264, avdec_h265,
+             libde265dec, v4l2slh264dec, v4l2slh265dec, videoscale, videoconvert, hailonet, hailofilter]
+  commands:
+    hailo_identify: "hailortcli fw-control identify 2>&1 | grep -a -E 'Firmware|Device Architecture|Product'"
+    hailo_pcie_link: "sudo lspci -vv -s $(lspci | grep -i hailo | cut -d' ' -f1) 2>/dev/null | grep -E 'LnkCap:|LnkSta:'"
+    pcie_topology: "lspci -t"
+    pcie_aer: "cat /sys/bus/pci/devices/*/aer_dev_correctable 2>/dev/null | grep -E 'TOTAL' | head -3"
+    rpi_firmware: "vcgencmd version | head -2"
+    nvme_present: "lspci | grep -i 'non-volatile'"
+    hef_info: "hailortcli parse-hef ${EB_MODELS}/yolo26n_h8l.hef 2>&1 | head -14"
+
+# Optional instruments (see gbench/hooks.py). Leave commented until a meter is available.
+# hooks:
+#   measure_start: "echo start >> /dev/shm/meter_marks.txt"
+#   measure_end:   "echo end   >> /dev/shm/meter_marks.txt"
+# power:
+#   sample_cmd: "python3 read_meter.py"   # prints watts
+#   interval_s: 1.0
+
+per_level_commands:
+  throttled: "vcgencmd get_throttled"     # 0x0 = never throttled / undervolted since boot (cumulative!)
+
+# Mode zone-alarm (gbench/zone.py): the pipeline ends with the vendor's detection export (one JSON file per camera in
+# /dev/shm); the zone check runs in tools/zonealarm (C++, same binary source on every platform) and writes alarm
+# events as JSON Lines. Zone in camera-frame coordinates (0..1 of the original picture): lower-middle part.
+zonealarm:
+  bin: ${EB_BUILD}/zonealarm/zonealarm
+  zone: [[0.20, 0.50], [0.80, 0.50], [0.80, 1.00], [0.20, 1.00]]
+  conf: 0.4
+  src_aspect: 1.7778        # 16:9 cameras; only used to undo the letterbox for TAPPAS coordinates
+  repeat_s: 1.0
+  hold_s: 1.0
